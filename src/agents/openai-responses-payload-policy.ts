@@ -45,6 +45,7 @@ type OpenAIResponsesPayloadPolicy = {
   allowsServiceTier: boolean;
   compactThreshold: number;
   explicitStore: boolean | undefined;
+  includeEncryptedReasoningContent: boolean;
   shouldStripDisabledReasoningPayload: boolean;
   shouldStripReasoningPayload: boolean;
   shouldStripPromptCache: boolean;
@@ -299,6 +300,29 @@ function shouldEnableOpenAIResponsesServerCompaction(
   return provider === "openai";
 }
 
+function shouldIncludeOpenAIResponsesEncryptedReasoningContent(
+  model: OpenAIResponsesPayloadModel,
+  extraParams: Record<string, unknown> | undefined,
+): boolean {
+  return (
+    extraParams?.responsesIncludeEncryptedReasoningContent === true &&
+    isOpenAIResponsesApi(normalizeLowercaseString(model.api))
+  );
+}
+
+function includeOpenAIResponsesEncryptedReasoningContent(
+  payloadObj: Record<string, unknown>,
+): void {
+  const include = payloadObj.include;
+  const existing = Array.isArray(include)
+    ? include.filter((entry) => typeof entry === "string")
+    : [];
+  if (!existing.includes("reasoning.encrypted_content")) {
+    existing.push("reasoning.encrypted_content");
+  }
+  payloadObj.include = existing;
+}
+
 function stripDisabledOpenAIReasoningPayload(payloadObj: Record<string, unknown>): void {
   const reasoning = payloadObj.reasoning;
   if (reasoning === "none") {
@@ -354,6 +378,10 @@ export function resolveOpenAIResponsesPayloadPolicy(
       parsePositiveInteger(options.extraParams?.responsesCompactThreshold) ??
       resolveOpenAIResponsesCompactThreshold(model),
     explicitStore,
+    includeEncryptedReasoningContent: shouldIncludeOpenAIResponsesEncryptedReasoningContent(
+      model,
+      options.extraParams,
+    ),
     shouldStripDisabledReasoningPayload,
     shouldStripReasoningPayload,
     shouldStripPromptCache:
@@ -385,6 +413,9 @@ export function applyOpenAIResponsesPayloadPolicy(
   if (policy.shouldStripPromptCache) {
     delete payloadObj.prompt_cache_key;
     delete payloadObj.prompt_cache_retention;
+  }
+  if (policy.includeEncryptedReasoningContent) {
+    includeOpenAIResponsesEncryptedReasoningContent(payloadObj);
   }
   if (policy.shouldStripReasoningPayload) {
     delete payloadObj.reasoning;

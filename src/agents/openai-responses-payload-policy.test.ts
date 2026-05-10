@@ -85,6 +85,46 @@ describe("openai responses payload policy", () => {
     expect(payload).not.toHaveProperty("prompt_cache_retention");
   });
 
+  it("can opt into encrypted reasoning content includes without forcing store for proxy-like responses routes", () => {
+    const policy = resolveOpenAIResponsesPayloadPolicy(
+      {
+        api: "openai-responses",
+        provider: "openai",
+        baseUrl: "https://inference.local/v1",
+      },
+      {
+        extraParams: { responsesIncludeEncryptedReasoningContent: true },
+        storeMode: "provider-policy",
+      },
+    );
+    const payload = {
+      store: false,
+      include: ["file_search_call.results"],
+    } satisfies Record<string, unknown>;
+
+    applyOpenAIResponsesPayloadPolicy(payload, policy);
+
+    expect(payload.store).toBe(false);
+    expect(payload.include).toEqual(["file_search_call.results", "reasoning.encrypted_content"]);
+  });
+
+  it("deduplicates encrypted reasoning content includes", () => {
+    const policy = resolveOpenAIResponsesPayloadPolicy(
+      { api: "openai-responses", provider: "openai", baseUrl: "https://inference.local/v1" },
+      {
+        extraParams: { responsesIncludeEncryptedReasoningContent: true },
+        storeMode: "provider-policy",
+      },
+    );
+    const payload = {
+      include: ["reasoning.encrypted_content"],
+    } satisfies Record<string, unknown>;
+
+    applyOpenAIResponsesPayloadPolicy(payload, policy);
+
+    expect(payload.include).toEqual(["reasoning.encrypted_content"]);
+  });
+
   it("keeps disabled reasoning payloads on native OpenAI responses models that support none", () => {
     const payload = {
       reasoning: {
