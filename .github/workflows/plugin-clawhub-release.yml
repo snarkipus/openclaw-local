@@ -224,7 +224,7 @@ jobs:
           fetch-depth: 1
 
       - name: Cache ClawHub CLI Bun artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.bun/install/cache
           key: clawhub-cli-bun-${{ runner.os }}-${{ env.CLAWHUB_REF }}-${{ hashFiles('clawhub-source/bun.lock', 'clawhub-source/bun.lockb') }}
@@ -436,7 +436,7 @@ jobs:
           fetch-depth: 1
 
       - name: Cache ClawHub CLI Bun artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.bun/install/cache
           key: clawhub-cli-bun-${{ runner.os }}-${{ env.CLAWHUB_REF }}-${{ hashFiles('clawhub-source/bun.lock', 'clawhub-source/bun.lockb') }}
