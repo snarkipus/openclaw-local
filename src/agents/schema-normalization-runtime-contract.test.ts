@@ -95,4 +95,32 @@ describe("OpenAI transport schema normalization runtime contract", () => {
     ]);
     expect(payload?.tools?.[0]?.parameters).toEqual(normalizedParameterFreeSchema());
   });
+
+  it("strips pi-ai bare Responses reasoning replay before stateless tool continuations", () => {
+    const model = createNativeOpenAIResponsesModel() as never;
+    let payload:
+      | {
+          input?: Array<Record<string, unknown>>;
+        }
+      | undefined;
+    const baseStreamFn: StreamFn = (modelArg, _contextArg, optionsArg) => {
+      payload = {
+        input: [
+          { type: "reasoning", id: "rs_non_persisted", summary: [] },
+          { type: "function_call", call_id: "call_1", name: "noop", arguments: "{}" },
+          { type: "function_call_output", call_id: "call_1", output: "ok" },
+        ],
+      };
+      optionsArg?.onPayload?.(payload, modelArg);
+      return {} as ReturnType<StreamFn>;
+    };
+    const streamFn = createOpenAIResponsesContextManagementWrapper(baseStreamFn, {});
+
+    void streamFn(model, { systemPrompt: "system", messages: [], tools: [] } as never, {});
+
+    expect(payload?.input?.map((item) => item.type)).toEqual([
+      "function_call",
+      "function_call_output",
+    ]);
+  });
 });

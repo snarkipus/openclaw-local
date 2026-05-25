@@ -1,7 +1,7 @@
 import type { AssistantMessage, Model, ToolResultMessage } from "@earendil-works/pi-ai";
-import { streamOpenAIResponses } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { describe, expect, it } from "vitest";
+import { buildOpenAIResponsesParams, testing } from "./openai-transport-stream.js";
 
 function buildModel(): Model<"openai-responses"> {
   return {
@@ -46,15 +46,32 @@ const ZERO_USAGE = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 } as const;
 
-function buildReasoningPart(id = "rs_test") {
+type OpenAIResponsesOutput = Parameters<typeof testing.processResponsesStream>[1];
+
+async function* streamChunks(chunks: readonly unknown[]): AsyncGenerator<never> {
+  for (const chunk of chunks) {
+    yield chunk as never;
+  }
+}
+
+function buildReasoningPart(
+  params: {
+    id?: string;
+    encryptedContent?: string;
+    metadata?: unknown;
+  } = {},
+) {
+  const replayItem = {
+    type: "reasoning",
+    id: params.id ?? "rs_test",
+    summary: [],
+    ...(params.encryptedContent ? { encrypted_content: params.encryptedContent } : {}),
+  };
   return {
     type: "thinking" as const,
     thinking: "internal",
-    thinkingSignature: JSON.stringify({
-      type: "reasoning",
-      id,
-      summary: [],
-    }),
+    thinkingSignature: JSON.stringify(replayItem),
+    ...(params.metadata ? { openclawReasoningReplay: params.metadata } : {}),
   };
 }
 
@@ -74,7 +91,7 @@ function buildAssistantMessage(params: {
   };
 }
 
-async function runAbortedOpenAIResponsesStream(params: {
+function buildOpenAIResponsesInput(params: {
   messages: Array<
     AssistantMessage | ToolResultMessage | { role: "user"; content: string; timestamp: number }
   >;
@@ -83,28 +100,17 @@ async function runAbortedOpenAIResponsesStream(params: {
     description: string;
     parameters: ReturnType<typeof Type.Object>;
   }>;
+  options?: Record<string, unknown>;
 }) {
-  const controller = new AbortController();
-  controller.abort();
-  let payload: Record<string, unknown> | undefined;
-
-  const stream = streamOpenAIResponses(
+  const payload = buildOpenAIResponsesParams(
     buildModel(),
     {
       systemPrompt: "system",
       messages: params.messages,
       ...(params.tools ? { tools: params.tools } : {}),
     },
-    {
-      apiKey: "test",
-      signal: controller.signal,
-      onPayload: (nextPayload) => {
-        payload = nextPayload as Record<string, unknown>;
-      },
-    },
+    params.options as never,
   );
-
-  await stream.result();
   const input = extractInput(payload);
   return {
     input,
@@ -113,11 +119,11 @@ async function runAbortedOpenAIResponsesStream(params: {
 }
 
 describe("openai-responses reasoning replay", () => {
-  it("replays reasoning for tool-call-only turns (OpenAI requires it)", async () => {
+  it("does not replay bare reasoning ids for stateless tool continuations", async () => {
     const assistantToolOnly = buildAssistantMessage({
       stopReason: "toolUse",
       content: [
-        buildReasoningPart(),
+        buildReasoningPart({ id: "rs_non_persisted" }),
         {
           type: "toolCall",
           id: "call_123|fc_123",
@@ -136,7 +142,7 @@ describe("openai-responses reasoning replay", () => {
       timestamp: Date.now(),
     };
 
-    const { input, types } = await runAbortedOpenAIResponsesStream({
+    const { input, types } = buildOpenAIResponsesInput({
       messages: [
         {
           role: "user",
@@ -160,9 +166,8 @@ describe("openai-responses reasoning replay", () => {
       ],
     });
 
-    expect(types).toContain("reasoning");
+    expect(types).not.toContain("reasoning");
     expect(types).toContain("function_call");
-    expect(types.indexOf("reasoning")).toBeLessThan(types.indexOf("function_call"));
 
     const functionCall = input.find(
       (item) =>
@@ -174,22 +179,193 @@ describe("openai-responses reasoning replay", () => {
     expect(functionCall?.id).toBe("fc_123");
   });
 
-  it("still replays reasoning when paired with an assistant message", async () => {
+  it("strips bare reasoning items recursively before Responses transport", () => {
+    const request = {
+      input: [
+        {
+          type: "message",
+          role: "user",
+          content: [
+            { type: "input_text", text: "continue" },
+            { type: "reasoning", id: "rs_nested", summary: [] },
+          ],
+        },
+        { type: "reasoning", id: "rs_top", summary: [] },
+        {
+          type: "reasoning",
+          id: "rs_encrypted",
+          encrypted_content: "ciphertext",
+          summary: [],
+        },
+      ],
+    };
+
+    const stripped = testing.stripBareResponsesReasoningInput(request as never);
+    const input = extractInput(stripped.request as Record<string, unknown>);
+    const message = input.find(
+      (item) =>
+        item && typeof item === "object" && (item as Record<string, unknown>).type === "message",
+    ) as Record<string, unknown> | undefined;
+    const content = Array.isArray(message?.content) ? message.content : [];
+
+    expect(stripped.stripped).toBe(true);
+    expect(input).not.toContainEqual(expect.objectContaining({ id: "rs_top" }));
+    expect(input).toContainEqual(expect.objectContaining({ id: "rs_encrypted" }));
+    expect(content).not.toContainEqual(expect.objectContaining({ id: "rs_nested" }));
+  });
+
+  it("replays encrypted reasoning when provenance matches", async () => {
+    const model = buildModel();
+    const metadata = testing.buildOpenAIResponsesReasoningReplayMetadata(model, {
+      authProfileId: "openai:test",
+      sessionId: "session-123",
+    });
     const assistantWithText = buildAssistantMessage({
       stopReason: "stop",
-      content: [buildReasoningPart(), { type: "text", text: "hello", textSignature: "msg_test" }],
+      content: [
+        buildReasoningPart({
+          id: "rs_encrypted",
+          encryptedContent: "ciphertext",
+          metadata,
+        }),
+        { type: "text", text: "hello", textSignature: "msg_test" },
+      ],
     });
 
-    const { types } = await runAbortedOpenAIResponsesStream({
+    const { input, types } = buildOpenAIResponsesInput({
       messages: [
         { role: "user", content: "Hi", timestamp: Date.now() },
         assistantWithText,
         { role: "user", content: "Ok", timestamp: Date.now() },
       ],
+      options: {
+        authProfileId: "openai:test",
+        sessionId: "session-123",
+        extraParams: { responsesIncludeEncryptedReasoningContent: true },
+      },
     });
 
     expect(types).toContain("reasoning");
     expect(types).toContain("message");
+    const reasoningItem = input.find(
+      (item) =>
+        item && typeof item === "object" && (item as Record<string, unknown>).type === "reasoning",
+    ) as Record<string, unknown> | undefined;
+    expect(reasoningItem).toMatchObject({
+      type: "reasoning",
+      id: "rs_encrypted",
+      encrypted_content: "ciphertext",
+    });
+  });
+
+  it("backfills encrypted reasoning from completed output before replay", async () => {
+    const model = buildModel();
+    const output: OpenAIResponsesOutput = {
+      role: "assistant" as const,
+      content: [],
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      usage: { ...ZERO_USAGE },
+      stopReason: "stop",
+      timestamp: Date.now(),
+    };
+
+    await testing.processResponsesStream(
+      streamChunks([
+        { type: "response.output_item.added", item: { type: "reasoning" } },
+        {
+          type: "response.output_item.done",
+          item: {
+            type: "reasoning",
+            id: "rs_completed_only",
+            summary: [{ type: "summary_text", text: "Need a tool." }],
+          },
+        },
+        {
+          type: "response.completed",
+          response: {
+            id: "resp_completed_only",
+            status: "completed",
+            output: [
+              {
+                type: "reasoning",
+                id: "rs_completed_only",
+                encrypted_content: "completed-ciphertext",
+                summary: [{ type: "summary_text", text: "Need a tool." }],
+              },
+            ],
+          },
+        },
+      ]),
+      output,
+      { push() {} },
+      model,
+      { authProfileId: "openai:test", sessionId: "session-123" },
+    );
+
+    const expectedReplayMetadata = testing.buildOpenAIResponsesReasoningReplayMetadata(model, {
+      authProfileId: "openai:test",
+      sessionId: "session-123",
+    });
+    const thinkingBlock = output.content[0] as {
+      thinkingSignature?: string;
+      openclawReasoningReplay?: unknown;
+    };
+    const replayItem = JSON.parse(thinkingBlock.thinkingSignature ?? "{}") as Record<
+      string,
+      unknown
+    >;
+
+    expect(replayItem).toMatchObject({
+      type: "reasoning",
+      id: "rs_completed_only",
+      encrypted_content: "completed-ciphertext",
+    });
+    expect(thinkingBlock.openclawReasoningReplay).toEqual(expectedReplayMetadata);
+
+    const assistantWithTool = buildAssistantMessage({
+      stopReason: "toolUse",
+      content: [
+        thinkingBlock as AssistantMessage["content"][number],
+        { type: "toolCall", id: "call_123|fc_123", name: "noop", arguments: {} },
+      ],
+    });
+    const toolResult: ToolResultMessage = {
+      role: "toolResult",
+      toolCallId: "call_123|fc_123",
+      toolName: "noop",
+      content: [{ type: "text", text: "ok" }],
+      isError: false,
+      timestamp: Date.now(),
+    };
+    const { input } = buildOpenAIResponsesInput({
+      messages: [
+        { role: "user", content: "Call noop.", timestamp: Date.now() },
+        assistantWithTool,
+        toolResult,
+      ],
+      tools: [
+        {
+          name: "noop",
+          description: "no-op",
+          parameters: Type.Object({}, { additionalProperties: false }),
+        },
+      ],
+      options: {
+        authProfileId: "openai:test",
+        sessionId: "session-123",
+        extraParams: { responsesIncludeEncryptedReasoningContent: true },
+      },
+    });
+
+    expect(
+      input.find((item) => (item as Record<string, unknown>).type === "reasoning"),
+    ).toMatchObject({
+      type: "reasoning",
+      id: "rs_completed_only",
+      encrypted_content: "completed-ciphertext",
+    });
   });
 
   it.each(["commentary", "final_answer"] as const)(
@@ -198,7 +374,7 @@ describe("openai-responses reasoning replay", () => {
       const assistantWithText = buildAssistantMessage({
         stopReason: "stop",
         content: [
-          buildReasoningPart(),
+          buildReasoningPart({ encryptedContent: "ciphertext" }),
           {
             type: "text",
             text: "hello",
@@ -207,7 +383,7 @@ describe("openai-responses reasoning replay", () => {
         ],
       });
 
-      const { input, types } = await runAbortedOpenAIResponsesStream({
+      const { input, types } = buildOpenAIResponsesInput({
         messages: [
           { role: "user", content: "Hi", timestamp: Date.now() },
           assistantWithText,

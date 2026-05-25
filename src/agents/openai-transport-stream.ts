@@ -105,6 +105,7 @@ type BaseStreamOptions = {
   temperature?: number;
   topP?: number;
   maxTokens?: number;
+  extraParams?: Record<string, unknown>;
   signal?: AbortSignal;
   apiKey?: string;
   cacheRetention?: "none" | "short" | "long";
@@ -797,6 +798,66 @@ function stripResponsesRequestEncryptedContent(
   };
 }
 
+function stripBareResponsesReasoningItems(value: unknown): { value: unknown; changed: boolean } {
+  if (!value || typeof value !== "object") {
+    return { value, changed: false };
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.flatMap((item) => {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const inputItem = item as Record<string, unknown>;
+        if (inputItem.type === "reasoning" && typeof inputItem.encrypted_content !== "string") {
+          changed = true;
+          return [];
+        }
+      }
+      const stripped = stripBareResponsesReasoningItems(item);
+      changed ||= stripped.changed;
+      return [stripped.value];
+    });
+    return changed ? { value: next, changed: true } : { value, changed: false };
+  }
+
+  let changed = false;
+  const next: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    const stripped = stripBareResponsesReasoningItems(child);
+    changed ||= stripped.changed;
+    next[key] = stripped.value;
+  }
+  return changed ? { value: next, changed: true } : { value, changed: false };
+}
+
+function stripBareResponsesReasoningInput(params: OpenAIResponsesRequestParams): {
+  request: OpenAIResponsesRequestParams;
+  stripped: boolean;
+} {
+  const strippedInput = stripBareResponsesReasoningItems(params.input);
+  if (!strippedInput.changed) {
+    return { request: params, stripped: false };
+  }
+  return {
+    request: {
+      ...params,
+      input: strippedInput.value as ResponseInput,
+    },
+    stripped: true,
+  };
+}
+
+function summarizeResponsesInputTypes(input: unknown): Array<string | undefined> {
+  if (!Array.isArray(input)) {
+    return [];
+  }
+  return input.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return undefined;
+    }
+    return (item as Record<string, unknown>).type as string | undefined;
+  });
+}
+
 function hashOptionalReplayContextValue(value: string | undefined): string | undefined {
   const normalized = value?.trim();
   return normalized ? shortHash(normalized) : undefined;
@@ -844,6 +905,15 @@ function tagOpenAIResponsesReasoningReplayItem(
   };
 }
 
+function tagOpenAIResponsesReasoningReplayBlock(
+  block: Record<string, unknown>,
+  model: Model<Api>,
+  options?: Pick<BaseStreamOptions, "authProfileId" | "sessionId">,
+): void {
+  block[OPENAI_RESPONSES_REASONING_REPLAY_BLOCK_META_KEY] =
+    buildOpenAIResponsesReasoningReplayMetadata(model, options);
+}
+
 function isOpenAIResponsesReasoningReplayMetadata(
   value: unknown,
 ): value is OpenAIResponsesReasoningReplayMetadata {
@@ -889,11 +959,14 @@ function prepareOpenAIResponsesReasoningItemForReplay(
   item: ReplayableResponseReasoningItem,
   context: OpenAIResponsesReplayContext,
   blockMetadata?: OpenAIResponsesReasoningReplayMetadata,
-): ReplayableResponseReasoningItem {
+  options?: { replayUnencryptedReasoningItems?: boolean },
+): ReplayableResponseReasoningItem | undefined {
   const { [OPENAI_RESPONSES_REASONING_REPLAY_META_KEY]: rawMetadata, ...rest } =
     item as ReplayableResponseReasoningItem & Record<string, unknown>;
   if (!("encrypted_content" in rest)) {
-    return rest as ReplayableResponseReasoningItem;
+    return options?.replayUnencryptedReasoningItems === false
+      ? undefined
+      : (rest as ReplayableResponseReasoningItem);
   }
   const metadata =
     blockMetadata ??
@@ -902,7 +975,60 @@ function prepareOpenAIResponsesReasoningItemForReplay(
     return rest as ReplayableResponseReasoningItem;
   }
   const stripped = stripEncryptedContentFields(rest);
-  return stripped.value as ReplayableResponseReasoningItem;
+  return options?.replayUnencryptedReasoningItems === false
+    ? undefined
+    : (stripped.value as ReplayableResponseReasoningItem);
+}
+
+function backfillCompletedOpenAIResponsesReasoningEncryptedContent(
+  response: Record<string, unknown> | undefined,
+  output: MutableAssistantOutput,
+  model: Model<Api>,
+  options?: Pick<BaseStreamOptions, "authProfileId" | "sessionId">,
+): void {
+  if (!Array.isArray(response?.output)) {
+    return;
+  }
+  const completedReasoningItems = response.output.filter(
+    (item): item is Record<string, unknown> =>
+      !!item &&
+      typeof item === "object" &&
+      !Array.isArray(item) &&
+      (item as Record<string, unknown>).type === "reasoning" &&
+      typeof (item as Record<string, unknown>).id === "string" &&
+      typeof (item as Record<string, unknown>).encrypted_content === "string",
+  );
+  if (completedReasoningItems.length === 0) {
+    return;
+  }
+
+  const encryptedContentById = new Map(
+    completedReasoningItems.map((item) => [item.id as string, item.encrypted_content as string]),
+  );
+  for (const block of output.content) {
+    if (block.type !== "thinking" || typeof block.thinkingSignature !== "string") {
+      continue;
+    }
+    let replayItem: Record<string, unknown>;
+    try {
+      replayItem = JSON.parse(block.thinkingSignature) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (replayItem.type !== "reasoning" || typeof replayItem.id !== "string") {
+      continue;
+    }
+    if (typeof replayItem.encrypted_content === "string") {
+      continue;
+    }
+    const encryptedContent = encryptedContentById.get(replayItem.id);
+    if (!encryptedContent) {
+      continue;
+    }
+    replayItem.encrypted_content = encryptedContent;
+    block.thinkingSignature = JSON.stringify(replayItem);
+    tagOpenAIResponsesReasoningReplayBlock(block as Record<string, unknown>, model, options);
+  }
 }
 
 async function createResponsesStreamWithEncryptedContentRetry(params: {
@@ -911,14 +1037,22 @@ async function createResponsesStreamWithEncryptedContentRetry(params: {
   requestOptions: unknown;
   model: Model<Api>;
 }): Promise<AsyncIterable<unknown>> {
+  const { request, stripped } = stripBareResponsesReasoningInput(params.request);
+  if (stripped) {
+    log.warn(
+      `[responses] stripped bare reasoning replay provider=${params.model.provider} ` +
+        `api=${params.model.api} model=${params.model.id} ` +
+        `inputTypes=${summarizeResponsesInputTypes(params.request.input).join(",")}`,
+    );
+  }
   try {
     return (await params.client.responses.create(
-      params.request as never,
+      request as never,
       params.requestOptions as never,
     )) as unknown as AsyncIterable<unknown>;
   } catch (error) {
-    const retryRequest = stripResponsesRequestEncryptedContent(params.request);
-    if (!isInvalidEncryptedContentError(error) || retryRequest === params.request) {
+    const retryRequest = stripResponsesRequestEncryptedContent(request);
+    if (!isInvalidEncryptedContentError(error) || retryRequest === request) {
       throw error;
     }
     log.warn(
@@ -973,6 +1107,7 @@ function convertResponsesMessages(
     includeSystemPrompt?: boolean;
     supportsDeveloperRole?: boolean;
     replayReasoningItems?: boolean;
+    replayUnencryptedReasoningItems?: boolean;
     replayResponsesItemIds?: boolean;
     sessionId?: string;
     authProfileId?: string;
@@ -1087,7 +1222,13 @@ function convertResponsesMessages(
               readOpenAIResponsesReasoningReplayBlockMetadata(
                 block as unknown as Record<string, unknown>,
               ),
+              {
+                replayUnencryptedReasoningItems: options?.replayUnencryptedReasoningItems,
+              },
             );
+            if (!replayableReasoningItem) {
+              continue;
+            }
             if (!shouldReplayResponsesItemIds) {
               delete replayableReasoningItem.id;
             }
@@ -1441,11 +1582,10 @@ async function processResponsesStream(
         currentBlock.thinking = summary;
         currentBlock.thinkingSignature = JSON.stringify(item);
         if ("encrypted_content" in item) {
-          currentBlock[OPENAI_RESPONSES_REASONING_REPLAY_BLOCK_META_KEY] =
-            buildOpenAIResponsesReasoningReplayMetadata(model, {
-              authProfileId: options?.authProfileId,
-              sessionId: options?.sessionId,
-            });
+          tagOpenAIResponsesReasoningReplayBlock(currentBlock, model, {
+            authProfileId: options?.authProfileId,
+            sessionId: options?.sessionId,
+          });
         }
         stream.push({
           type: "thinking_end",
@@ -1498,6 +1638,10 @@ async function processResponsesStream(
       if (typeof response?.id === "string") {
         output.responseId = response.id;
       }
+      backfillCompletedOpenAIResponsesReasoningEncryptedContent(response, output, model, {
+        authProfileId: options?.authProfileId,
+        sessionId: options?.sessionId,
+      });
       const usage = response?.usage as
         | {
             input_tokens?: number;
@@ -1983,6 +2127,10 @@ export function buildOpenAIResponsesParams(
   const compat = getCompat(model as OpenAIModeModel);
   const supportsDeveloperRole =
     typeof compat.supportsDeveloperRole === "boolean" ? compat.supportsDeveloperRole : undefined;
+  const payloadPolicy = resolveOpenAIResponsesPayloadPolicy(model, {
+    storeMode: "disable",
+    extraParams: options?.extraParams,
+  });
   const messages = convertResponsesMessages(
     model,
     context,
@@ -1991,6 +2139,7 @@ export function buildOpenAIResponsesParams(
       includeSystemPrompt: !isCodexResponses,
       supportsDeveloperRole,
       replayReasoningItems: true,
+      replayUnencryptedReasoningItems: false,
       replayResponsesItemIds: !isNativeCodexResponses,
       authProfileId: options?.authProfileId,
       sessionId: options?.sessionId,
@@ -2000,9 +2149,6 @@ export function buildOpenAIResponsesParams(
     ensureOpenAICodexResponsesInput(messages, context);
   }
   const cacheRetention = resolveCacheRetention(options?.cacheRetention);
-  const payloadPolicy = resolveOpenAIResponsesPayloadPolicy(model, {
-    storeMode: "disable",
-  });
   const params: OpenAIResponsesRequestParams = {
     model: model.id,
     input: messages,
@@ -3466,6 +3612,7 @@ export const testing = {
   buildOpenAIResponsesReasoningReplayMetadata,
   normalizeResponsesFailedEvent,
   prepareOpenAIResponsesReasoningItemForReplay,
+  stripBareResponsesReasoningInput,
   stripResponsesRequestEncryptedContent,
   tagOpenAIResponsesReasoningReplayItem,
   summarizeResponsesFailedNoDetailsObservation,

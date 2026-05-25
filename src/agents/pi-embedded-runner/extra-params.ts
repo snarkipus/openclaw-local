@@ -493,6 +493,7 @@ function createStreamFnWithExtraParams(
     }
     return underlying(callModel, context, {
       ...streamParams,
+      extraParams,
       ...(cacheRetention ? { cacheRetention } : {}),
       ...options,
     });

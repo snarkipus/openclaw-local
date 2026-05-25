@@ -350,6 +350,19 @@ function applyOpenAIFastModePayloadOverrides(params: {
   }
 }
 
+function stripBareOpenAIResponsesReasoningReplay(payloadObj: Record<string, unknown>): void {
+  if (!Array.isArray(payloadObj.input)) {
+    return;
+  }
+  payloadObj.input = payloadObj.input.filter((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return true;
+    }
+    const inputItem = item as Record<string, unknown>;
+    return inputItem.type !== "reasoning" || "encrypted_content" in inputItem;
+  });
+}
+
 /** @deprecated OpenAI provider-owned stream helper; do not use from third-party plugins. */
 export function createOpenAIResponsesContextManagementWrapper(
   baseStreamFn: StreamFn | undefined,
@@ -363,7 +376,12 @@ export function createOpenAIResponsesContextManagementWrapper(
       enableServerCompaction: true,
       storeMode: "provider-policy",
     });
+    const shouldSanitizeStatelessReasoning =
+      normalizeOptionalLowercaseString(model.api) === "openai-responses" ||
+      normalizeOptionalLowercaseString(model.api) === "azure-openai-responses" ||
+      normalizeOptionalLowercaseString(model.api) === "openai-codex-responses";
     if (
+      !shouldSanitizeStatelessReasoning &&
       policy.explicitStore === undefined &&
       !policy.useServerCompaction &&
       !policy.shouldStripStore &&
@@ -378,7 +396,11 @@ export function createOpenAIResponsesContextManagementWrapper(
       ...options,
       onPayload: (payload) => {
         if (payload && typeof payload === "object") {
-          applyOpenAIResponsesPayloadPolicy(payload as Record<string, unknown>, policy);
+          const payloadObj = payload as Record<string, unknown>;
+          if (shouldSanitizeStatelessReasoning) {
+            stripBareOpenAIResponsesReasoningReplay(payloadObj);
+          }
+          applyOpenAIResponsesPayloadPolicy(payloadObj, policy);
         }
         return originalOnPayload?.(payload, model);
       },

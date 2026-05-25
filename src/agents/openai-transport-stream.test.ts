@@ -1907,6 +1907,33 @@ describe("openai transport stream", () => {
     expect(params.include).toEqual(["reasoning.encrypted_content"]);
   });
 
+  it("includes encrypted Responses reasoning content when extra params enable it", () => {
+    const params = buildOpenAIResponsesParams(
+      {
+        id: "gpt-5.5",
+        name: "GPT-5.5",
+        api: "openai-responses",
+        provider: "openai",
+        baseUrl: "https://api.openai.com/v1",
+        reasoning: true,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 200000,
+        maxTokens: 8192,
+      } satisfies Model<"openai-responses">,
+      {
+        systemPrompt: "system",
+        messages: [],
+        tools: [],
+      } as never,
+      {
+        extraParams: { responsesIncludeEncryptedReasoningContent: true },
+      },
+    ) as { include?: string[] };
+
+    expect(params.include).toEqual(["reasoning.encrypted_content"]);
+  });
+
   it("keeps developer role for native OpenAI reasoning responses models", () => {
     const params = buildOpenAIResponsesParams(
       {
@@ -2254,11 +2281,7 @@ describe("openai transport stream", () => {
     };
 
     const reasoningItem = params.input?.find((item) => item.type === "reasoning");
-    expectRecordFields(reasoningItem, {
-      type: "reasoning",
-    });
-    expect(reasoningItem?.id).toBeUndefined();
-    expect(reasoningItem).not.toHaveProperty("encrypted_content");
+    expect(reasoningItem).toBeUndefined();
     const assistantMessage = params.input?.find(
       (item) => item.type === "message" && item.role === "assistant",
     );
@@ -2383,7 +2406,7 @@ describe("openai transport stream", () => {
     });
   });
 
-  it("strips encrypted reasoning replay when provenance does not match", () => {
+  it("drops encrypted reasoning replay when provenance does not match", () => {
     const model = {
       id: "gpt-5.4",
       name: "GPT-5.4",
@@ -2449,14 +2472,10 @@ describe("openai transport stream", () => {
     };
 
     const reasoningItem = params.input?.find((item) => item.type === "reasoning");
-    expectRecordFields(reasoningItem, {
-      type: "reasoning",
-      id: "rs_prior",
-    });
-    expect(reasoningItem).not.toHaveProperty("encrypted_content");
+    expect(reasoningItem).toBeUndefined();
   });
 
-  it("strips encrypted reasoning replay when the auth profile provenance changes", () => {
+  it("drops encrypted reasoning replay when the auth profile provenance changes", () => {
     const model = {
       id: "gpt-5.4",
       name: "GPT-5.4",
@@ -2522,11 +2541,7 @@ describe("openai transport stream", () => {
     };
 
     const reasoningItem = params.input?.find((item) => item.type === "reasoning");
-    expectRecordFields(reasoningItem, {
-      type: "reasoning",
-      id: "rs_prior",
-    });
-    expect(reasoningItem).not.toHaveProperty("encrypted_content");
+    expect(reasoningItem).toBeUndefined();
   });
 
   it("keeps embedded replay provenance as a compatibility fallback", () => {
