@@ -328,12 +328,17 @@ export class GatewayClient {
         return undefined;
       };
     }
-    const unregisterGatewayLoopbackBypass = registerManagedProxyGatewayLoopbackBypass(url);
+    let unregisterGatewayLoopbackBypass = registerManagedProxyGatewayLoopbackBypass(url);
+    const clearGatewayLoopbackBypass = () => {
+      unregisterGatewayLoopbackBypass?.();
+      unregisterGatewayLoopbackBypass = undefined;
+    };
     let ws: WebSocket;
     try {
       ws = new WebSocket(url, wsOptions as ClientOptions);
-    } finally {
-      unregisterGatewayLoopbackBypass?.();
+    } catch (err) {
+      clearGatewayLoopbackBypass();
+      throw err;
     }
     this.ws = ws;
     this.socketOpened = false;
@@ -342,6 +347,7 @@ export class GatewayClient {
     this.clearConnectChallengeTimeout();
 
     ws.on("open", () => {
+      clearGatewayLoopbackBypass();
       this.socketOpened = true;
       if (url.startsWith("wss://") && this.opts.tlsFingerprint) {
         const tlsError = this.validateTlsFingerprint();
@@ -355,6 +361,7 @@ export class GatewayClient {
     });
     ws.on("message", (data) => this.handleMessage(rawDataToString(data)));
     ws.on("close", (code, reason) => {
+      clearGatewayLoopbackBypass();
       const reasonText = rawDataToString(reason);
       const connectErrorDetailCode = this.pendingConnectErrorDetailCode;
       const connectErrorDetails = this.pendingConnectErrorDetails;
@@ -409,6 +416,7 @@ export class GatewayClient {
       this.opts.onClose?.(code, reasonText);
     });
     ws.on("error", (err) => {
+      clearGatewayLoopbackBypass();
       logDebug(`gateway client error: ${formatGatewayClientErrorForLog(err)}`);
       if (!this.connectSent) {
         this.opts.onConnectError?.(err instanceof Error ? err : new Error(String(err)));

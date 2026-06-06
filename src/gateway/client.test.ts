@@ -381,7 +381,7 @@ describe("GatewayClient security checks", () => {
     client.stop();
   });
 
-  it("keeps gateway-only loopback bypass active only during WebSocket construction", () => {
+  it("keeps gateway-only loopback bypass active until WebSocket opens", () => {
     process.env.OPENCLAW_PROXY_ACTIVE = "1";
     process.env.OPENCLAW_PROXY_LOOPBACK_MODE = "gateway-only";
     process.env.HTTP_PROXY = "http://127.0.0.1:3128";
@@ -402,7 +402,7 @@ describe("GatewayClient security checks", () => {
 
     expect(proxylineRegisterBypassMock).toHaveBeenCalledWith({ url: "ws://127.0.0.1:18789" });
     expect(bypassActiveDuringConstruction).toEqual([true]);
-    expect(proxylineUnregisterBypassMock).toHaveBeenCalledOnce();
+    expect(proxylineUnregisterBypassMock).not.toHaveBeenCalled();
     const ws = getLatestWs();
 
     ws.emitOpen();
@@ -425,7 +425,7 @@ describe("GatewayClient security checks", () => {
     client.start();
 
     expect(proxylineRegisterBypassMock).toHaveBeenCalledWith({ url: "ws://127.0.0.1:18789" });
-    expect(proxylineUnregisterBypassMock).toHaveBeenCalledOnce();
+    expect(proxylineUnregisterBypassMock).not.toHaveBeenCalled();
     const ws = getLatestWs();
 
     ws.emitError(new Error("proxy connection failed"));
